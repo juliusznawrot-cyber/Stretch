@@ -91,6 +91,7 @@ static NSColor *green(void) { return [NSColor colorWithRed:.16 green:.68 blue:.3
 @property NSStatusItem *item;
 @property CGVirtualDisplay *virt;
 @property int w, h;
+@property NSString *why; // co sie nie udalo
 @property CGDirectDisplayID real; // ekran, ktory teraz rozciagamy
 @property NSTimer *guard;
 - (void)toggle:(id)s;
@@ -126,6 +127,7 @@ static OSStatus hot(EventHandlerCallRef a, EventRef e, void *u) { [gApp toggle:n
         [self choose:1]; [NSApp terminate:nil]; return;
     }
     if (![a containsObject:@"--test"]) [self showWindow];
+    if ([a containsObject:@"--zgoda"] && !CGPreflightScreenCaptureAccess()) [self performSelector:@selector(toggle:) withObject:nil afterDelay:.5];
     if ([a containsObject:@"--test"]) {
         printf("zgoda na nagrywanie: %d\n", CGPreflightScreenCaptureAccess()); fflush(stdout);
         if (!CGPreflightScreenCaptureAccess()) { [NSApp terminate:nil]; return; }
@@ -212,21 +214,32 @@ static OSStatus hot(EventHandlerCallRef a, EventRef e, void *u) { [gApp toggle:n
     if (self.virt) { [self off]; return; }
     if (!CGPreflightScreenCaptureAccess()) {
         CGRequestScreenCaptureAccess();
-        NSAlert *a = [NSAlert new]; a.messageText = @"Potrzebna jedna zgoda";
-        a.informativeText = @"Włącz „Stretch” w Ustawienia > Prywatność i ochrona > Nagrywanie ekranu, a potem kliknij „Już włączone”. Apka otworzy się ponownie. Nic nie nagrywa i nigdzie nie wysyła.";
-        [a addButtonWithTitle:@"Już włączone"]; [a addButtonWithTitle:@"Później"];
+        BOOL moved = [NSBundle.mainBundle.bundlePath containsString:@"/AppTranslocation/"]; // odpalona prosto z Pobranych
+        NSAlert *a = [NSAlert new]; a.messageText = moved ? @"Przenieś Stretch do Aplikacji" : @"Potrzebna jedna zgoda";
+        a.informativeText = moved ? @"Zamknij Stretch, przeciągnij go z Pobranych do folderu Aplikacje i otwórz stamtąd. Inaczej Mac nie zapamięta zgody."
+            : @"Włącz „Stretch” w Ustawienia > Prywatność i ochrona > Nagrywanie ekranu, a potem kliknij „Już włączone”. Apka otworzy się ponownie.\n\nJest włączone, a dalej nie działa? Kliknij „Napraw zgodę”: stara zgoda zniknie i Mac zapyta od nowa.\n\nApka nic nie nagrywa i nigdzie nie wysyła.";
+        if (moved) [a addButtonWithTitle:@"OK"];
+        else { [a addButtonWithTitle:@"Już włączone"]; [a addButtonWithTitle:@"Napraw zgodę"]; [a addButtonWithTitle:@"Później"]; }
         [NSApp activateIgnoringOtherApps:YES];
-        if ([a runModal] == NSAlertFirstButtonReturn) {
+        NSModalResponse k = [a runModal];
+        if (!moved && k != NSAlertThirdButtonReturn) {
+            // Zgoda jest przypisana do konkretnej wersji apki; po podmianie stary wpis trzeba skasowac (tylko nasz).
             NSTask *t = [NSTask new]; t.executableURL = [NSURL fileURLWithPath:@"/bin/sh"];
-            t.arguments = @[@"-c", @"sleep 1; /usr/bin/open \"$0\"", NSBundle.mainBundle.bundlePath];
+            t.arguments = @[@"-c", k == NSAlertSecondButtonReturn ? @"sleep 1; /usr/bin/tccutil reset ScreenCapture \"$1\"; /usr/bin/open \"$0\" --args --zgoda" : @"sleep 1; /usr/bin/open \"$0\"", NSBundle.mainBundle.bundlePath, NSBundle.mainBundle.bundleIdentifier ?: @"local.stretch.ekran"];
             [t launchAndReturnError:nil]; [NSApp terminate:nil];
         }
         [self menu]; return;
     }
     [self.win orderOut:nil];
-    if (![self on]) { [self off]; NSAlert *a = [NSAlert new]; a.messageText = @"Nie udało się włączyć tej rozdzielczości"; a.informativeText = @"Obraz został bez zmian."; [NSApp activateIgnoringOtherApps:YES]; [a runModal]; return; }
+    self.why = nil;
+    if (![self on]) { [self off]; [self tell]; return; }
     // przez timer, nie dispatch: okienko odpalone z bloku kolejki zatrzymuje cala glowna kolejke
     [self performSelector:@selector(confirm) withObject:nil afterDelay:1.5];
+}
+- (void)tell {
+    NSAlert *a = [NSAlert new]; a.messageText = @"Nie udało się rozciągnąć obrazu";
+    a.informativeText = [NSString stringWithFormat:@"Wrócił normalny obraz.\n\nPowód: %@\nStretch %@, macOS %@", self.why ?: @"nieznany", [NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleShortVersionString"] ?: @"?", NSProcessInfo.processInfo.operatingSystemVersionString];
+    [NSApp activateIgnoringOtherApps:YES]; [a runModal]; [self menu];
 }
 - (void)confirm {
     if (!self.virt || self.guard) return;
@@ -246,7 +259,7 @@ static OSStatus hot(EventHandlerCallRef a, EventRef e, void *u) { [gApp toggle:n
     CGDirectDisplayID b = self.real = target();
     uint32_t cnt = 0; CGDirectDisplayID all[16]; CGGetOnlineDisplayList(16, all, &cnt); // przed dodaniem wirtualnego
     size_t bw = CGDisplayPixelsWide(b);
-    if (!b || !NSClassFromString(@"CGVirtualDisplay")) return NO;
+    if (!b || !NSClassFromString(@"CGVirtualDisplay")) { self.why = b ? @"ten macOS nie ma wirtualnych ekranów" : @"nie znaleziono ekranu"; return NO; }
     CGVirtualDisplayDescriptor *d = [NSClassFromString(@"CGVirtualDisplayDescriptor") new];
     d.queue = dispatch_get_main_queue(); d.name = @"Rozciagacz";
     d.maxPixelsWide = self.w; d.maxPixelsHigh = self.h;
@@ -254,11 +267,11 @@ static OSStatus hot(EventHandlerCallRef a, EventRef e, void *u) { [gApp toggle:n
     d.sizeInMillimeters = mm.width > 50 && mm.height > 50 ? mm : CGSizeMake(530, 300);
     d.vendorID = 0x5243; d.productID = 0x1000 + self.w; d.serialNum = 1;
     self.virt = [[NSClassFromString(@"CGVirtualDisplay") alloc] initWithDescriptor:d];
-    if (!self.virt) return NO;
+    if (!self.virt) { self.why = @"system nie utworzył wirtualnego ekranu"; return NO; }
     CGVirtualDisplaySettings *s = [NSClassFromString(@"CGVirtualDisplaySettings") new];
     s.hiDPI = 0;
     s.modes = @[[[NSClassFromString(@"CGVirtualDisplayMode") alloc] initWithWidth:self.w height:self.h refreshRate:60]];
-    if (![self.virt applySettings:s]) return NO;
+    if (![self.virt applySettings:s]) { self.why = @"system odrzucił tę rozdzielczość"; return NO; }
     CGDisplayConfigRef c; CGError e = 1000;
     for (int k = 0; k < 20 && e; k++) {
         [NSThread sleepForTimeInterval:.1];
@@ -268,10 +281,11 @@ static OSStatus hot(EventHandlerCallRef a, EventRef e, void *u) { [gApp toggle:n
         if (e) { CGCancelDisplayConfiguration(c); continue; }
         e = CGCompleteDisplayConfiguration(c, kCGConfigureForAppOnly);
     }
-    if (e) return NO;
+    if (e) { self.why = [NSString stringWithFormat:@"nie da się przełączyć ekranu (kod %d)", e]; return NO; }
     // Kopiowanie przenioslo okna na wirtualny ekran; teraz rozlaczamy i stykamy ekrany tylko rogiem,
     // zeby myszka nie uciekala.
     [NSThread sleepForTimeInterval:.4];
+    self.why = @"nie da się ustawić ekranów obok siebie";
     if (CGBeginDisplayConfiguration(&c)) return NO;
     CGConfigureDisplayMirrorOfDisplay(c, b, kCGNullDirectDisplay);
     CGConfigureDisplayOrigin(c, self.virt.displayID, 0, 0);
@@ -285,7 +299,7 @@ static OSStatus hot(EventHandlerCallRef a, EventRef e, void *u) { [gApp toggle:n
     dispatch_after(dispatch_time(0, NSEC_PER_SEC / 2), dispatch_get_main_queue(), ^{ if (self.virt == v) [self draw:b]; });
     return YES;
 }
-- (void)fail:(NSString *)why { dispatch_async(dispatch_get_main_queue(), ^{ NSLog(@"blad: %@", why); if (self.virt) [self off]; }); }
+- (void)fail:(NSString *)why { dispatch_async(dispatch_get_main_queue(), ^{ NSLog(@"blad: %@", why); if (!self.virt) return; self.why = why; if (self.guard) [NSApp abortModal]; [self off]; [self performSelector:@selector(tell) withObject:nil afterDelay:.5]; }); }
 - (void)draw:(CGDirectDisplayID)b {
     NSScreen *sc = nil;
     for (NSScreen *x in NSScreen.screens) if ([x.deviceDescription[@"NSScreenNumber"] unsignedIntValue] == b) sc = x;
