@@ -27,10 +27,13 @@
 @property(readonly) unsigned displayID;
 @end
 
-static CGDirectDisplayID builtin(void) {
+// Ekran do rozciagniecia: glowny (tez zewnetrzny monitor), nigdy nasz wlasny wirtualny.
+static CGDirectDisplayID target(void) {
+    CGDirectDisplayID m = CGMainDisplayID();
+    if (m && CGDisplayVendorNumber(m) != 0x5243) return m;
     uint32_t n = 0; CGDirectDisplayID ids[16];
     CGGetOnlineDisplayList(16, ids, &n);
-    for (uint32_t i = 0; i < n; i++) if (CGDisplayIsBuiltin(ids[i])) return ids[i];
+    for (uint32_t i = 0; i < n; i++) if (CGDisplayVendorNumber(ids[i]) != 0x5243) return ids[i];
     return kCGNullDirectDisplay;
 }
 
@@ -88,6 +91,7 @@ static NSColor *green(void) { return [NSColor colorWithRed:.16 green:.68 blue:.3
 @property NSStatusItem *item;
 @property CGVirtualDisplay *virt;
 @property int w, h;
+@property CGDirectDisplayID real; // ekran, ktory teraz rozciagamy
 @property NSTimer *guard;
 - (void)toggle:(id)s;
 @end
@@ -141,7 +145,7 @@ static OSStatus hot(EventHandlerCallRef a, EventRef e, void *u) { [gApp toggle:n
     }
 }
 - (void)report:(const char *)l {
-    CGDirectDisplayID b = builtin(); uint32_t n = 0; CGDirectDisplayID ids[16];
+    CGDirectDisplayID b = self.real ?: target(); uint32_t n = 0; CGDirectDisplayID ids[16];
     CGGetOnlineDisplayList(16, ids, &n);
     printf("%s: ekranow %u, wbudowany kopiuje %u\n", l, n, CGDisplayMirrorsDisplay(b));
     for (uint32_t i = 0; i < n; i++) { CGDisplayModeRef m = CGDisplayCopyDisplayMode(ids[i]);
@@ -239,12 +243,15 @@ static OSStatus hot(EventHandlerCallRef a, EventRef e, void *u) { [gApp toggle:n
     if (r != NSAlertFirstButtonReturn) [self off];
 }
 - (BOOL)on {
-    CGDirectDisplayID b = builtin();
+    CGDirectDisplayID b = self.real = target();
+    uint32_t cnt = 0; CGDirectDisplayID all[16]; CGGetOnlineDisplayList(16, all, &cnt); // przed dodaniem wirtualnego
+    size_t bw = CGDisplayPixelsWide(b);
     if (!b || !NSClassFromString(@"CGVirtualDisplay")) return NO;
     CGVirtualDisplayDescriptor *d = [NSClassFromString(@"CGVirtualDisplayDescriptor") new];
     d.queue = dispatch_get_main_queue(); d.name = @"Rozciagacz";
     d.maxPixelsWide = self.w; d.maxPixelsHigh = self.h;
-    d.sizeInMillimeters = CGDisplayScreenSize(b); // fizycznie ten sam ksztalt co wbudowany
+    CGSize mm = CGDisplayScreenSize(b); // niektore monitory podaja 0
+    d.sizeInMillimeters = mm.width > 50 && mm.height > 50 ? mm : CGSizeMake(530, 300);
     d.vendorID = 0x5243; d.productID = 0x1000 + self.w; d.serialNum = 1;
     self.virt = [[NSClassFromString(@"CGVirtualDisplay") alloc] initWithDescriptor:d];
     if (!self.virt) return NO;
@@ -256,6 +263,7 @@ static OSStatus hot(EventHandlerCallRef a, EventRef e, void *u) { [gApp toggle:n
     for (int k = 0; k < 20 && e; k++) {
         [NSThread sleepForTimeInterval:.1];
         if (CGBeginDisplayConfiguration(&c)) continue;
+        for (uint32_t i = 0; i < cnt; i++) if (all[i] != b && CGDisplayMirrorsDisplay(all[i]) == b) CGConfigureDisplayMirrorOfDisplay(c, all[i], kCGNullDirectDisplay);
         e = CGConfigureDisplayMirrorOfDisplay(c, b, self.virt.displayID);
         if (e) { CGCancelDisplayConfiguration(c); continue; }
         e = CGCompleteDisplayConfiguration(c, kCGConfigureForAppOnly);
@@ -268,6 +276,8 @@ static OSStatus hot(EventHandlerCallRef a, EventRef e, void *u) { [gApp toggle:n
     CGConfigureDisplayMirrorOfDisplay(c, b, kCGNullDirectDisplay);
     CGConfigureDisplayOrigin(c, self.virt.displayID, 0, 0);
     CGConfigureDisplayOrigin(c, b, self.w, self.h);
+    int32_t x = self.w + (int32_t)bw; // pozostale monitory w rzedzie za rozciaganym
+    for (uint32_t i = 0; i < cnt; i++) if (all[i] != b && CGDisplayVendorNumber(all[i]) != 0x5243) { CGConfigureDisplayOrigin(c, all[i], x, self.h); x += CGDisplayPixelsWide(all[i]); }
     if (CGCompleteDisplayConfiguration(c, kCGConfigureForAppOnly)) return NO;
     self.busy = [NSProcessInfo.processInfo beginActivityWithOptions:NSActivityUserInitiated | NSActivityLatencyCritical reason:@"obraz"];
     [self menu];
@@ -322,7 +332,7 @@ static OSStatus hot(EventHandlerCallRef a, EventRef e, void *u) { [gApp toggle:n
     [st stopCaptureWithCompletionHandler:nil];
     [self.cover orderOut:nil]; self.cover = nil; self.pic = nil;
     if (self.busy) { [NSProcessInfo.processInfo endActivity:self.busy]; self.busy = nil; }
-    CGDirectDisplayID b = builtin(); CGDisplayConfigRef c;
+    CGDirectDisplayID b = self.real; self.real = 0; CGDisplayConfigRef c;
     if (b && CGDisplayMirrorsDisplay(b) && !CGBeginDisplayConfiguration(&c)) {
         CGConfigureDisplayMirrorOfDisplay(c, b, kCGNullDirectDisplay);
         CGCompleteDisplayConfiguration(c, kCGConfigureForAppOnly);
