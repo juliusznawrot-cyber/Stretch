@@ -37,6 +37,18 @@ static CGDirectDisplayID target(void) {
     return kCGNullDirectDisplay;
 }
 
+// Odswiezanie, na ktorym teraz chodzi ekran.
+static int hzOf(CGDirectDisplayID b) {
+    CGDisplayModeRef m = CGDisplayCopyDisplayMode(b); double r = m ? CGDisplayModeGetRefreshRate(m) : 0; if (m) CGDisplayModeRelease(m);
+    if (r < 1) for (NSScreen *x in NSScreen.screens) if ([x.deviceDescription[@"NSScreenNumber"] unsignedIntValue] == b) r = x.maximumFramesPerSecond;
+    return r < 30 ? 60 : (int)lround(r);
+}
+static BOOL virtualOn(void) {
+    uint32_t n = 0; CGDirectDisplayID ids[16]; CGGetOnlineDisplayList(16, ids, &n);
+    for (uint32_t i = 0; i < n; i++) if (CGDisplayVendorNumber(ids[i]) == 0x5243) return YES;
+    return NO;
+}
+
 // Trzy poziomy: szerokosc, wysokosc, nazwa. Im wezszy obraz, tym mocniej sie rozciaga.
 static NSArray *levels(void) { return @[@[@1600, @1080, @"Mniej"], @[@1440, @1080, @"Średnio"], @[@1280, @1080, @"Więcej"]]; }
 static NSColor *green(void) { return [NSColor colorWithRed:.16 green:.68 blue:.38 alpha:1]; }
@@ -90,7 +102,7 @@ static NSColor *green(void) { return [NSColor colorWithRed:.16 green:.68 blue:.3
 @property double lag;
 @property NSStatusItem *item;
 @property CGVirtualDisplay *virt;
-@property int w, h;
+@property int w, h, hz;
 @property NSString *why; // co sie nie udalo
 @property CGDirectDisplayID real; // ekran, ktory teraz rozciagamy
 @property NSTimer *guard;
@@ -171,7 +183,7 @@ static OSStatus hot(EventHandlerCallRef a, EventRef e, void *u) { [gApp toggle:n
     [m addItemWithTitle:@"Zamknij (przywraca normalny obraz)" action:@selector(terminate:) keyEquivalent:@"q"];
     self.item.menu = m;
     self.sw.state = on;
-    self.sub.stringValue = on ? @"Włączony" : @"Wyłączony";
+    self.sub.stringValue = on ? [NSString stringWithFormat:@"Włączony, %d Hz", self.hz] : @"Wyłączony";
     for (Card *k in self.cards) { k.picked = [levels()[k.idx][0] intValue] == self.w; k.needsDisplay = YES; }
 }
 - (void)setLevel:(NSInteger)k { self.w = [levels()[k][0] intValue]; self.h = [levels()[k][1] intValue]; }
@@ -256,9 +268,15 @@ static OSStatus hot(EventHandlerCallRef a, EventRef e, void *u) { [gApp toggle:n
     if (r != NSAlertFirstButtonReturn) [self off];
 }
 - (BOOL)on {
+    for (int k = 0; k < 20 && virtualOn(); k++) [NSThread sleepForTimeInterval:.1]; // stary moze jeszcze znikac
+    if (virtualOn()) { self.why = @"inny Stretch już jest włączony"; return NO; }
     CGDirectDisplayID b = self.real = target();
     uint32_t cnt = 0; CGDirectDisplayID all[16]; CGGetOnlineDisplayList(16, all, &cnt); // przed dodaniem wirtualnego
     size_t bw = CGDisplayPixelsWide(b);
+    self.hz = hzOf(b);
+    int vhz = self.hz <= 75 ? self.hz * 2 : self.hz; // wolny ekran: dwa razy czestsze klatki = swiezszy obraz
+    CGDisplayModeRef was = CGDisplayCopyDisplayMode(b); // kopiowanie potrafi zmienic tryb monitora
+    id keep = CFBridgingRelease(was);
     if (!b || !NSClassFromString(@"CGVirtualDisplay")) { self.why = b ? @"ten macOS nie ma wirtualnych ekranów" : @"nie znaleziono ekranu"; return NO; }
     CGVirtualDisplayDescriptor *d = [NSClassFromString(@"CGVirtualDisplayDescriptor") new];
     d.queue = dispatch_get_main_queue(); d.name = @"Rozciagacz";
@@ -270,8 +288,12 @@ static OSStatus hot(EventHandlerCallRef a, EventRef e, void *u) { [gApp toggle:n
     if (!self.virt) { self.why = @"system nie utworzył wirtualnego ekranu"; return NO; }
     CGVirtualDisplaySettings *s = [NSClassFromString(@"CGVirtualDisplaySettings") new];
     s.hiDPI = 0;
-    s.modes = @[[[NSClassFromString(@"CGVirtualDisplayMode") alloc] initWithWidth:self.w height:self.h refreshRate:60]];
-    if (![self.virt applySettings:s]) { self.why = @"system odrzucił tę rozdzielczość"; return NO; }
+    BOOL ok = NO;
+    for (NSNumber *q in @[@(vhz), @(self.hz), @60]) {
+        s.modes = @[[[NSClassFromString(@"CGVirtualDisplayMode") alloc] initWithWidth:self.w height:self.h refreshRate:q.doubleValue]];
+        if ((ok = [self.virt applySettings:s])) break;
+    }
+    if (!ok) { self.why = @"system odrzucił tę rozdzielczość"; return NO; }
     CGDisplayConfigRef c; CGError e = 1000;
     for (int k = 0; k < 20 && e; k++) {
         [NSThread sleepForTimeInterval:.1];
@@ -288,6 +310,7 @@ static OSStatus hot(EventHandlerCallRef a, EventRef e, void *u) { [gApp toggle:n
     self.why = @"nie da się ustawić ekranów obok siebie";
     if (CGBeginDisplayConfiguration(&c)) return NO;
     CGConfigureDisplayMirrorOfDisplay(c, b, kCGNullDirectDisplay);
+    if (keep) CGConfigureDisplayWithDisplayMode(c, b, (__bridge CGDisplayModeRef)keep, NULL); // rozdzielczosc i herce jak przedtem
     CGConfigureDisplayOrigin(c, self.virt.displayID, 0, 0);
     CGConfigureDisplayOrigin(c, b, self.w, self.h);
     int32_t x = self.w + (int32_t)bw; // pozostale monitory w rzedzie za rozciaganym
@@ -324,7 +347,7 @@ static OSStatus hot(EventHandlerCallRef a, EventRef e, void *u) { [gApp toggle:n
             for (SCDisplay *x in sh.displays) if (x.displayID == v.displayID) d = x;
             if (!d) { [self fail:er.localizedDescription ?: @"brak obrazu"]; return; }
             SCStreamConfiguration *k = [SCStreamConfiguration new];
-            k.width = self.w; k.height = self.h; k.minimumFrameInterval = kCMTimeZero; k.queueDepth = 4;
+            k.width = self.w; k.height = self.h; k.minimumFrameInterval = kCMTimeZero; k.queueDepth = 3;
             k.pixelFormat = kCVPixelFormatType_32BGRA; k.showsCursor = YES;
             self.stream = [[SCStream alloc] initWithFilter:[[SCContentFilter alloc] initWithDisplay:d excludingWindows:@[]] configuration:k delegate:self];
             [self.stream addStreamOutput:self type:SCStreamOutputTypeScreen sampleHandlerQueue:dispatch_queue_create("obraz", dispatch_queue_attr_make_with_qos_class(NULL, QOS_CLASS_USER_INTERACTIVE, 0)) error:nil];
